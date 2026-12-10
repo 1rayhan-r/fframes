@@ -256,6 +256,7 @@ impl FFramesRenderBackend for CpuRenderingBackend {
                 writer
                     .submit_frame(claim, frame)
                     .map_err(|err| FFramesRendererError::RenderChunkError(worker, err))?;
+                worker_local_decoders.finish_frame(1);
                 logger.log_frame(rendered_frames, worker);
                 rendered_frames += 1;
             }
@@ -332,5 +333,138 @@ impl FFramesRenderBackend for CpuRenderingBackend {
         )?;
 
         Ok(frame.pixels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::CpuRenderingBackend;
+    use crate::{
+        AudioMap, Color, Duration, FFramesContext, FFramesSyncedVideoFrame, Frame, MediaDirectory,
+        RenderOptions, Svgr, SyncVideoFrameInput, Video, fframes_logger::FFramesLoggerVariant,
+    };
+
+    #[derive(Debug)]
+    struct SourceClip;
+
+    impl Video for SourceClip {
+        const FPS: usize = 10;
+        const WIDTH: usize = 32;
+        const HEIGHT: usize = 32;
+        const BACKGROUND_COLOR: Color = Color::BLACK;
+
+        fn duration(&self) -> Duration<'_> {
+            Duration::Frames(2)
+        }
+
+        fn audio(&self) -> AudioMap<'_> {
+            AudioMap::none()
+        }
+
+        fn render_frame<'a>(&'a self, _frame: Frame, _ctx: &FFramesContext<'a, '_>) -> Svgr<'a> {
+            crate::svgr!(
+                <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <rect width="32" height="32" fill="#f00" />
+                </svg>
+            )
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct VideoThenStill {
+        open_after_decode: AtomicUsize,
+        open_at_end: AtomicUsize,
+    }
+
+    impl Video for VideoThenStill {
+        const FPS: usize = 10;
+        const WIDTH: usize = 32;
+        const HEIGHT: usize = 32;
+        const BACKGROUND_COLOR: Color = Color::BLACK;
+
+        fn duration(&self) -> Duration<'_> {
+            Duration::Frames(10)
+        }
+
+        fn audio(&self) -> AudioMap<'_> {
+            AudioMap::none()
+        }
+
+        fn render_frame<'a>(&'a self, frame: Frame, ctx: &FFramesContext<'a, '_>) -> Svgr<'a> {
+            if frame.index == 0 {
+                let decoded = frame
+                    .get_synced_video_frame(ctx, "clip.mp4", &SyncVideoFrameInput::default())
+                    .expect("clip.mp4 frame 0 should decode");
+                let image = decoded.into_image();
+                self.open_after_decode
+                    .store(frame.__internal_open_video_decoders(), Ordering::Relaxed);
+                return crate::svgr!(
+                    <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                        <image href={image.href()} width="32" height="32" />
+                    </svg>
+                );
+            }
+            if frame.index == 9 {
+                self.open_at_end
+                    .store(frame.__internal_open_video_decoders(), Ordering::Relaxed);
+            }
+            crate::svgr!(
+                <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <rect width="32" height="32" fill="#000" />
+                </svg>
+            )
+        }
+    }
+
+    #[test]
+    fn cpu_export_closes_idle_video_decoders() {
+        let dir =
+            std::env::temp_dir().join(format!("fframes-cpu-decoders-{}", uuid::Uuid::new_v4()));
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        let clip_path = media_dir.join("clip.mp4");
+        crate::render(
+            &clip_path,
+            &SourceClip,
+            CpuRenderingBackend {
+                concurrency: 1,
+                ..Default::default()
+            },
+            &RenderOptions {
+                logger: FFramesLoggerVariant::Silent,
+                tmp_files_directory: Some(&dir.join("clip-chunks")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let folder = MediaDirectory::read_folder(&media_dir).unwrap();
+        let media = folder.process_media_source().unwrap();
+        let video = VideoThenStill::default();
+        let output = dir.join("out.mp4");
+
+        crate::render(
+            &output,
+            &video,
+            CpuRenderingBackend {
+                concurrency: 1,
+                ..Default::default()
+            },
+            &RenderOptions {
+                logger: FFramesLoggerVariant::Silent,
+                media: Some(&media),
+                tmp_files_directory: Some(&dir.join("out-chunks")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(video.open_after_decode.load(Ordering::Relaxed), 1);
+        assert_eq!(video.open_at_end.load(Ordering::Relaxed), 0);
     }
 }

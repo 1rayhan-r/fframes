@@ -71,6 +71,12 @@ impl Frame {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn __internal_open_video_decoders(&self) -> usize {
+        self.worker_local_video_decoders.open_decoders()
+    }
+
     /// Clones a frame but subtracts offset from the relative index for the resulting frame.
     /// Example: Scene frames are always shifting by the scene start frames.
     pub fn clone_with_scene_offset(frame: &Frame, offset: usize) -> Self {

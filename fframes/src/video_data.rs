@@ -372,16 +372,35 @@ impl VideoDecodersWorker {
         }
     }
 
-    /// Retire idle decoder sessions outside the pool lock, including after a seek
-    /// into a scene that contains no video files.
+    /// Retire idle decoder sessions outside the pool lock after a frame finishes.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn finish_preview_frame(&self, concurrent_jobs: usize) {
+    pub fn finish_frame(&self, grace_frames: usize) {
         let retired = self
             .pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .finish_frame(concurrent_jobs);
+            .finish_frame(grace_frames);
         drop(retired);
+    }
+
+    /// Retire idle decoder sessions outside the pool lock, including after a seek
+    /// into a scene that contains no video files.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_preview_frame(&self, concurrent_jobs: usize) {
+        self.finish_frame(concurrent_jobs);
+    }
+
+    /// Number of video decoders currently kept open in this worker's pool.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn open_decoders(&self) -> usize {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sources
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 
     #[cfg(target_arch = "wasm32")]
